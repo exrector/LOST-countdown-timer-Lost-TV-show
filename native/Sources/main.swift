@@ -2,6 +2,7 @@ import AppKit
 import WebKit
 import Darwin
 import Carbon
+import SystemConfiguration
 import AVFoundation
 
 // Decode each effect once; all nodes use the same continuously running audio clock.
@@ -223,6 +224,33 @@ final class StationPage: NSObject, WKNavigationDelegate {
     func close() { if role == "tv" { app?.audio.stopAll() }; shuttingDown = true; web.configuration.userContentController.removeScriptMessageHandler(forName: "station"); web.stopLoading(); window.close() }
 }
 
+enum StationKey: UInt32, CaseIterable {
+    case panel = 4, call = 5, desktop = 6
+    static let signature: OSType = 0x4C4F5354
+    var code: UInt32 {
+        switch self {
+        case .panel: return UInt32(kVK_F4)
+        case .call: return UInt32(kVK_F5)
+        case .desktop: return UInt32(kVK_F6)
+        }
+    }
+    static func enabled(host: String?, bundle: String) -> Bool {
+        host == "Mac-mini-AK" && bundle == "/Users/exrectormini/LOST/LOST.app"
+    }
+    static let isAK = enabled(host: SCDynamicStoreCopyLocalHostName(nil) as String?, bundle: Bundle.main.bundlePath)
+}
+
+struct StationKeyFilter {
+    private var held = Set<StationKey>()
+    private var last = [StationKey: TimeInterval]()
+    mutating func accept(_ key: StationKey, down: Bool, now: TimeInterval) -> Bool {
+        guard down else { held.remove(key); return false }
+        guard held.insert(key).inserted, now - (last[key] ?? -1) >= 0.5 else { return false }
+        last[key] = now
+        return true
+    }
+}
+
 final class StationApp: NSObject, NSApplicationDelegate {
     var pages: [String: StationPage] = [:]
     lazy var audio = StationAudio()
@@ -247,9 +275,9 @@ final class StationApp: NSObject, NSApplicationDelegate {
     var diagnostics = false
     var preview = false
     var desktopMode = false
-    var desktopKeyDown = false
+    var keyFilter = StationKeyFilter()
     var lastDesktopToggle = Date.distantPast
-    var hotKey: EventHotKeyRef?
+    var hotKeys = [StationKey: EventHotKeyRef]()
     var hotKeyHandler: EventHandlerRef?
     var localKeyMonitor: Any?
     var activity: NSObjectProtocol?
@@ -347,20 +375,56 @@ final class StationApp: NSObject, NSApplicationDelegate {
             InstallEventHandler(GetApplicationEventTarget(), { _, event, context in
                 guard let context = context, let event = event else { return OSStatus(eventNotHandledErr) }
                 let app = Unmanaged<StationApp>.fromOpaque(context).takeUnretainedValue()
-                if GetEventKind(event) == UInt32(kEventHotKeyReleased) { app.desktopKeyDown = false }
-                else if !app.desktopKeyDown { app.desktopKeyDown = true; app.toggleDesktop("global") }
+                var id = EventHotKeyID()
+                guard GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                                       nil, MemoryLayout<EventHotKeyID>.size, nil, &id) == noErr,
+                      id.signature == StationKey.signature, let key = StationKey(rawValue: id.id) else {
+                    return OSStatus(eventNotHandledErr)
+                }
+                app.handleKey(key, down: GetEventKind(event) == UInt32(kEventHotKeyPressed), source: "global")
                 return noErr
             }, events.count, buffer.baseAddress, Unmanaged.passUnretained(self).toOpaque(), &hotKeyHandler)
         }
-        let registered = result == noErr ? RegisterEventHotKey(UInt32(kVK_F6), 0, EventHotKeyID(signature: 0x4C4F5354, id: 6), GetApplicationEventTarget(), 0, &hotKey) : result
-        if registered != noErr {
-            NSLog("LOST: global PF6 unavailable (%d); local PF6 and Dock remain available", registered)
-            localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                if event.keyCode == UInt16(kVK_F6) && event.modifierFlags.intersection([.command,.control,.option,.shift]).isEmpty {
-                    if !event.isARepeat { self?.toggleDesktop("local") }; return nil
-                }
-                return event
+        var fallback = [UInt16: StationKey]()
+        for key in StationKey.allCases where key == .desktop || StationKey.isAK {
+            var ref: EventHotKeyRef?
+            let id = EventHotKeyID(signature: StationKey.signature, id: key.rawValue)
+            let status = result == noErr ? RegisterEventHotKey(key.code, 0, id, GetApplicationEventTarget(), 0, &ref) : result
+            if status == noErr, let ref = ref {
+                hotKeys[key] = ref
+            } else {
+                fallback[UInt16(key.code)] = key
+                logKey("PF\(key.rawValue) global unavailable (\(status)), local only")
             }
+        }
+        if !fallback.isEmpty {
+            localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
+                guard let key = fallback[event.keyCode] else { return event }
+                if event.type == .keyUp {
+                    self?.handleKey(key, down: false, source: "local")
+                    return event
+                }
+                guard event.modifierFlags.intersection([.command,.control,.option,.shift]).isEmpty else { return event }
+                if !event.isARepeat { self?.handleKey(key, down: true, source: "local") }
+                return nil
+            }
+        }
+    }
+
+    func handleKey(_ key: StationKey, down: Bool, source: String) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard keyFilter.accept(key, down: down, now: now) else { return }
+        switch key {
+        case .desktop:
+            toggleDesktop(source)
+        case .panel:
+            guard StationKey.isAK else { return }
+            DistributedNotificationCenter.default().postNotificationName(Notification.Name("com.exrector.pal.toggleOrb"), object: nil, userInfo: nil, deliverImmediately: true)
+            logKey("PF4 \(source) -> toggleOrb")
+        case .call:
+            guard StationKey.isAK else { return }
+            DistributedNotificationCenter.default().postNotificationName(Notification.Name("com.exrector.pal.toggleCall"), object: nil, userInfo: nil, deliverImmediately: true)
+            logKey("PF5 \(source) -> toggleCall")
         }
     }
     var stationShown: Bool { !desktopMode && !NSApp.isHidden }
@@ -506,7 +570,7 @@ final class StationApp: NSObject, NSApplicationDelegate {
             default: break
             }
         }
-        let info: [String: Any] = ["pid": getpid(), "owner": owner, "ownerToken": ownerToken, "bundle": Bundle.main.bundlePath, "renderer": "WKWebView", "desktopMode": desktopMode, "hidden": NSApp.isHidden, "globalPF6": hotKey != nil, "inputSource": inputSourceSnapshot(), "microphone": microphone.snapshot(), "updatedAt": Date().timeIntervalSince1970,
+        let info: [String: Any] = ["pid": getpid(), "owner": owner, "ownerToken": ownerToken, "bundle": Bundle.main.bundlePath, "renderer": "WKWebView", "desktopMode": desktopMode, "hidden": NSApp.isHidden, "globalPF4": hotKeys[.panel] != nil, "globalPF5": hotKeys[.call] != nil, "globalPF6": hotKeys[.desktop] != nil, "inputSource": inputSourceSnapshot(), "microphone": microphone.snapshot(), "updatedAt": Date().timeIntervalSince1970,
             "windows": pages.mapValues { ["url": $0.web.url?.absoluteString ?? "", "loading": $0.web.isLoading,
                                           "width": $0.web.bounds.width, "height": $0.web.bounds.height] as [String: Any] }]
         if let data = try? JSONSerialization.data(withJSONObject: info, options: [.sortedKeys]) { try? data.write(to: statusURL, options: .atomic) }
@@ -545,7 +609,8 @@ final class StationApp: NSObject, NSApplicationDelegate {
         microphone.shutdown()
         watchdog?.invalidate(); snapshotTimer?.invalidate()
         if owner > 0 { audio.stopAll() }
-        if let hotKey = hotKey { UnregisterEventHotKey(hotKey) }
+        for ref in hotKeys.values { UnregisterEventHotKey(ref) }
+        hotKeys.removeAll()
         if let handler = hotKeyHandler { RemoveEventHandler(handler) }
         if let monitor = localKeyMonitor { NSEvent.removeMonitor(monitor) }
         if let activity = activity { ProcessInfo.processInfo.endActivity(activity) }
