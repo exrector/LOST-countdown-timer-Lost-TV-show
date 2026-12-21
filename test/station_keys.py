@@ -12,6 +12,7 @@ let path = "/Users/exrectormini/LOST/LOST.app"
 precondition(StationKey.enabled(host:"Mac-mini-AK", bundle:path))
 precondition(!StationKey.enabled(host:"MacBook", bundle:path))
 precondition(!StationKey.enabled(host:"Mac-mini-AK", bundle:"/tmp/LOST.app"))
+precondition(StationKey.mute.code == UInt32(kVK_F3))
 precondition(StationKey.panel.code == UInt32(kVK_F4))
 precondition(StationKey.call.code == UInt32(kVK_F5))
 precondition(StationKey.desktop.code == UInt32(kVK_F6))

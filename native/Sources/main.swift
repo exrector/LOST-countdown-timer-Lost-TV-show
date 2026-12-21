@@ -225,10 +225,11 @@ final class StationPage: NSObject, WKNavigationDelegate {
 }
 
 enum StationKey: UInt32, CaseIterable {
-    case panel = 4, call = 5, desktop = 6
+    case mute = 3, panel = 4, call = 5, desktop = 6
     static let signature: OSType = 0x4C4F5354
     var code: UInt32 {
         switch self {
+        case .mute: return UInt32(kVK_F3)
         case .panel: return UInt32(kVK_F4)
         case .call: return UInt32(kVK_F5)
         case .desktop: return UInt32(kVK_F6)
@@ -417,6 +418,10 @@ final class StationApp: NSObject, NSApplicationDelegate {
         switch key {
         case .desktop:
             toggleDesktop(source)
+        case .mute:
+            guard StationKey.isAK else { return }
+            DistributedNotificationCenter.default().postNotificationName(Notification.Name("com.exrector.pal.toggleMute"), object: nil, userInfo: nil, deliverImmediately: true)
+            logKey("PF3 \(source) -> toggleMute")
         case .panel:
             guard StationKey.isAK else { return }
             DistributedNotificationCenter.default().postNotificationName(Notification.Name("com.exrector.pal.toggleOrb"), object: nil, userInfo: nil, deliverImmediately: true)
@@ -570,7 +575,7 @@ final class StationApp: NSObject, NSApplicationDelegate {
             default: break
             }
         }
-        let info: [String: Any] = ["pid": getpid(), "owner": owner, "ownerToken": ownerToken, "bundle": Bundle.main.bundlePath, "renderer": "WKWebView", "desktopMode": desktopMode, "hidden": NSApp.isHidden, "globalPF4": hotKeys[.panel] != nil, "globalPF5": hotKeys[.call] != nil, "globalPF6": hotKeys[.desktop] != nil, "inputSource": inputSourceSnapshot(), "microphone": microphone.snapshot(), "updatedAt": Date().timeIntervalSince1970,
+        let info: [String: Any] = ["pid": getpid(), "owner": owner, "ownerToken": ownerToken, "bundle": Bundle.main.bundlePath, "renderer": "WKWebView", "desktopMode": desktopMode, "hidden": NSApp.isHidden, "globalPF3": hotKeys[.mute] != nil, "globalPF4": hotKeys[.panel] != nil, "globalPF5": hotKeys[.call] != nil, "globalPF6": hotKeys[.desktop] != nil, "inputSource": inputSourceSnapshot(), "microphone": microphone.snapshot(), "updatedAt": Date().timeIntervalSince1970,
             "windows": pages.mapValues { ["url": $0.web.url?.absoluteString ?? "", "loading": $0.web.isLoading,
                                           "width": $0.web.bounds.width, "height": $0.web.bounds.height] as [String: Any] }]
         if let data = try? JSONSerialization.data(withJSONObject: info, options: [.sortedKeys]) { try? data.write(to: statusURL, options: .atomic) }
